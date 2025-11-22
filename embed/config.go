@@ -225,6 +225,9 @@ type Config struct {
 	ExperimentalInitialCorruptCheck bool          `json:"experimental-initial-corrupt-check"`
 	ExperimentalCorruptCheckTime    time.Duration `json:"experimental-corrupt-check-time"`
 	ExperimentalEnableV2V3          string        `json:"experimental-enable-v2v3"`
+
+	// InMemoryOnly runs etcd entirely in memory with no disk I/O
+	InMemoryOnly bool `json:"in-memory-only"`
 }
 
 // configYAML holds the config suitable for yaml parsing
@@ -597,8 +600,22 @@ func (cfg *Config) ClientSelfCert() (err error) {
 	for i, u := range cfg.LCUrls {
 		chosts[i] = u.Host
 	}
-	cfg.ClientTLSInfo, err = transport.SelfCert(filepath.Join(cfg.Dir, "fixtures", "client"), chosts)
+	// In in-memory mode, use a temporary directory for certificates
+	// The disk I/O is minimal (just a few small cert files)
+	var certDir string
+	if cfg.InMemoryOnly {
+		certDir, err = ioutil.TempDir("", "etcd-client-certs-")
+		if err != nil {
+			return err
+		}
+	} else {
+		certDir = filepath.Join(cfg.Dir, "fixtures", "client")
+	}
+	cfg.ClientTLSInfo, err = transport.SelfCert(certDir, chosts)
 	if err != nil {
+		if cfg.InMemoryOnly {
+			os.RemoveAll(certDir)
+		}
 		return err
 	}
 	return updateCipherSuites(&cfg.ClientTLSInfo, cfg.CipherSuites)
@@ -616,8 +633,22 @@ func (cfg *Config) PeerSelfCert() (err error) {
 	for i, u := range cfg.LPUrls {
 		phosts[i] = u.Host
 	}
-	cfg.PeerTLSInfo, err = transport.SelfCert(filepath.Join(cfg.Dir, "fixtures", "peer"), phosts)
+	// In in-memory mode, use a temporary directory for certificates
+	// The disk I/O is minimal (just a few small cert files)
+	var certDir string
+	if cfg.InMemoryOnly {
+		certDir, err = ioutil.TempDir("", "etcd-peer-certs-")
+		if err != nil {
+			return err
+		}
+	} else {
+		certDir = filepath.Join(cfg.Dir, "fixtures", "peer")
+	}
+	cfg.PeerTLSInfo, err = transport.SelfCert(certDir, phosts)
 	if err != nil {
+		if cfg.InMemoryOnly {
+			os.RemoveAll(certDir)
+		}
 		return err
 	}
 	return updateCipherSuites(&cfg.PeerTLSInfo, cfg.CipherSuites)

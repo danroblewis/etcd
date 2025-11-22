@@ -260,30 +260,33 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 	st := store.New(StoreClusterPrefix, StoreKeysPrefix)
 
 	var (
-		w  *wal.WAL
-		n  raft.Node
-		s  *raft.MemoryStorage
-		id types.ID
-		cl *membership.RaftCluster
+		w      *wal.WAL
+		memWAL *wal.MemoryWAL
+		n      raft.Node
+		s      *raft.MemoryStorage
+		id     types.ID
+		cl     *membership.RaftCluster
 	)
 
 	if cfg.MaxRequestBytes > recommendedMaxRequestBytes {
 		plog.Warningf("MaxRequestBytes %v exceeds maximum recommended size %v", cfg.MaxRequestBytes, recommendedMaxRequestBytes)
 	}
 
-	if terr := fileutil.TouchDirAll(cfg.DataDir); terr != nil {
-		return nil, fmt.Errorf("cannot access data directory: %v", terr)
+	// Use factory to create storage components based on configuration
+	storageFactory := NewStorageFactory(cfg)
+	if err = storageFactory.EnsureDataDirectories(); err != nil {
+		return nil, fmt.Errorf("cannot access data directory: %v", err)
 	}
 
-	haveWAL := wal.Exist(cfg.WALDir())
+	haveWAL := storageFactory.WALExists()
+	ss, memSS := storageFactory.CreateSnapshotter()
 
-	if err = fileutil.TouchDirAll(cfg.SnapDir()); err != nil {
-		plog.Fatalf("create snapshot directory error: %v", err)
+	var bepath string
+	var beExist bool
+	if !cfg.InMemoryOnly {
+		bepath = cfg.backendPath()
+		beExist = fileutil.Exist(bepath)
 	}
-	ss := snap.New(cfg.SnapDir())
-
-	bepath := cfg.backendPath()
-	beExist := fileutil.Exist(bepath)
 	be := openBackend(cfg)
 
 	defer func() {
@@ -326,7 +329,7 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 		cl.SetStore(st)
 		cl.SetBackend(be)
 		cfg.Print()
-		id, n, s, w = startNode(cfg, cl, nil)
+		id, n, s, w, memWAL = startNode(cfg, cl, nil)
 	case !haveWAL && cfg.NewCluster:
 		if err = cfg.VerifyBootstrap(); err != nil {
 			return nil, err
@@ -360,22 +363,35 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 		cl.SetStore(st)
 		cl.SetBackend(be)
 		cfg.PrintWithInitial()
-		id, n, s, w = startNode(cfg, cl, cl.MemberIDs())
+		id, n, s, w, memWAL = startNode(cfg, cl, cl.MemberIDs())
 	case haveWAL:
-		if err = fileutil.IsDirWriteable(cfg.MemberDir()); err != nil {
-			return nil, fmt.Errorf("cannot write to member directory: %v", err)
-		}
+		if !cfg.InMemoryOnly {
+			if err = fileutil.IsDirWriteable(cfg.MemberDir()); err != nil {
+				return nil, fmt.Errorf("cannot write to member directory: %v", err)
+			}
 
-		if err = fileutil.IsDirWriteable(cfg.WALDir()); err != nil {
-			return nil, fmt.Errorf("cannot write to WAL directory: %v", err)
+			if err = fileutil.IsDirWriteable(cfg.WALDir()); err != nil {
+				return nil, fmt.Errorf("cannot write to WAL directory: %v", err)
+			}
 		}
 
 		if cfg.ShouldDiscover() {
-			plog.Warningf("discovery token ignored since a cluster has already been initialized. Valid log found at %q", cfg.WALDir())
+			if cfg.InMemoryOnly {
+				plog.Warningf("discovery token ignored in in-memory mode")
+			} else {
+				plog.Warningf("discovery token ignored since a cluster has already been initialized. Valid log found at %q", cfg.WALDir())
+			}
 		}
-		snapshot, err = ss.Load()
-		if err != nil && err != snap.ErrNoSnapshot {
-			return nil, err
+		if cfg.InMemoryOnly {
+			snapshot, err = memSS.Load()
+			if err != nil && err != snap.ErrNoSnapshotMemory {
+				return nil, err
+			}
+		} else if ss != nil {
+			snapshot, err = ss.Load()
+			if err != nil && err != snap.ErrNoSnapshot {
+				return nil, err
+			}
 		}
 		if snapshot != nil {
 			if err = st.Recovery(snapshot.Data); err != nil {
@@ -388,14 +404,14 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 		}
 		cfg.Print()
 		if !cfg.ForceNewCluster {
-			id, cl, n, s, w = restartNode(cfg, snapshot)
+			id, cl, n, s, w, memWAL = restartNode(cfg, snapshot)
 		} else {
-			id, cl, n, s, w = restartAsStandaloneNode(cfg, snapshot)
+			id, cl, n, s, w, memWAL = restartAsStandaloneNode(cfg, snapshot)
 		}
 		cl.SetStore(st)
 		cl.SetBackend(be)
 		cl.Recover(api.UpdateCapability)
-		if cl.Version() != nil && !cl.Version().LessThan(semver.Version{Major: 3}) && !beExist {
+		if !cfg.InMemoryOnly && cl.Version() != nil && !cl.Version().LessThan(semver.Version{Major: 3}) && !beExist {
 			os.RemoveAll(bepath)
 			return nil, fmt.Errorf("database file (%v) of the backend is missing", bepath)
 		}
@@ -403,14 +419,25 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 		return nil, fmt.Errorf("unsupported bootstrap config")
 	}
 
-	if terr := fileutil.TouchDirAll(cfg.MemberDir()); terr != nil {
-		return nil, fmt.Errorf("cannot access member directory: %v", terr)
+	if err = storageFactory.EnsureMemberDirectory(); err != nil {
+		return nil, fmt.Errorf("cannot access member directory: %v", err)
 	}
 
 	sstats := stats.NewServerStats(cfg.Name, id.String())
 	lstats := stats.NewLeaderStats(id.String())
 
 	heartbeat := time.Duration(cfg.TickMs) * time.Millisecond
+	
+	var storage Storage
+	if cfg.InMemoryOnly {
+		if memWAL == nil {
+			return nil, fmt.Errorf("expected MemoryWAL in in-memory mode")
+		}
+		storage = NewMemoryStorage(memWAL, memSS)
+	} else {
+		storage = NewStorage(w, ss)
+	}
+
 	srv = &EtcdServer{
 		readych:     make(chan struct{}),
 		Cfg:         cfg,
@@ -423,7 +450,7 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 				Node:        n,
 				heartbeat:   heartbeat,
 				raftStorage: s,
-				storage:     NewStorage(w, ss),
+				storage:     storage,
 			},
 		),
 		id:            id,
@@ -447,7 +474,7 @@ func NewServer(cfg ServerConfig) (srv *EtcdServer, err error) {
 	// If we recover mvcc.KV first, it will attach the keys to the wrong lessor before it recovers.
 	srv.lessor = lease.NewLessor(srv.be, int64(math.Ceil(minTTL.Seconds())))
 	srv.kv = mvcc.New(srv.be, srv.lessor, &srv.consistIndex)
-	if beExist {
+	if !cfg.InMemoryOnly && beExist {
 		kvindex := srv.kv.ConsistentIndex()
 		// TODO: remove kvindex != 0 checking when we do not expect users to upgrade
 		// etcd from pre-3.0 release.

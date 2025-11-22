@@ -173,6 +173,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 		AuthToken:                  cfg.AuthToken,
 		InitialCorruptCheck:        cfg.ExperimentalInitialCorruptCheck,
 		CorruptCheckTime:           cfg.ExperimentalCorruptCheckTime,
+		InMemoryOnly:               cfg.InMemoryOnly,
 		Debug:                      cfg.Debug,
 	}
 

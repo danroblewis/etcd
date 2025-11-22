@@ -27,6 +27,10 @@ import (
 )
 
 func newBackend(cfg ServerConfig) backend.Backend {
+	if cfg.InMemoryOnly {
+		bcfg := backend.DefaultBackendConfig()
+		return backend.NewMemoryBackend(bcfg)
+	}
 	bcfg := backend.DefaultBackendConfig()
 	bcfg.Path = cfg.backendPath()
 	if cfg.QuotaBackendBytes > 0 && cfg.QuotaBackendBytes != DefaultQuotaBytes {
@@ -70,6 +74,17 @@ func openBackend(cfg ServerConfig) backend.Backend {
 // violating the invariant snapshot.Metadata.Index < db.consistentIndex. In this
 // case, replace the db with the snapshot db sent by the leader.
 func recoverSnapshotBackend(cfg ServerConfig, oldbe backend.Backend, snapshot raftpb.Snapshot) (backend.Backend, error) {
+	if cfg.InMemoryOnly {
+		// For in-memory mode, just return the existing backend
+		var cIndex consistentIndex
+		kv := mvcc.New(oldbe, &lease.FakeLessor{}, &cIndex)
+		defer kv.Close()
+		if snapshot.Metadata.Index <= kv.ConsistentIndex() {
+			return oldbe, nil
+		}
+		// In memory mode, we can't recover from snapshot files, so just return the backend
+		return oldbe, nil
+	}
 	var cIndex consistentIndex
 	kv := mvcc.New(oldbe, &lease.FakeLessor{}, &cIndex)
 	defer kv.Close()

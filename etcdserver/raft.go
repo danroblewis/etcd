@@ -393,7 +393,7 @@ func (r *raftNode) advanceTicks(ticks int) {
 	}
 }
 
-func startNode(cfg ServerConfig, cl *membership.RaftCluster, ids []types.ID) (id types.ID, n raft.Node, s *raft.MemoryStorage, w *wal.WAL) {
+func startNode(cfg ServerConfig, cl *membership.RaftCluster, ids []types.ID) (id types.ID, n raft.Node, s *raft.MemoryStorage, w *wal.WAL, memWAL *wal.MemoryWAL) {
 	var err error
 	member := cl.MemberByName(cfg.Name)
 	metadata := pbutil.MustMarshal(
@@ -402,7 +402,9 @@ func startNode(cfg ServerConfig, cl *membership.RaftCluster, ids []types.ID) (id
 			ClusterID: uint64(cl.ID()),
 		},
 	)
-	if w, err = wal.Create(cfg.WALDir(), metadata); err != nil {
+	storageFactory := NewStorageFactory(cfg)
+	w, memWAL, err = storageFactory.CreateWAL(metadata)
+	if err != nil {
 		plog.Panicf("create wal error: %v", err)
 	}
 	peers := make([]raft.Peer, len(ids))
@@ -430,15 +432,30 @@ func startNode(cfg ServerConfig, cl *membership.RaftCluster, ids []types.ID) (id
 	raftStatusMu.Lock()
 	raftStatus = n.Status
 	raftStatusMu.Unlock()
-	return id, n, s, w
+	return id, n, s, w, memWAL
 }
 
-func restartNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types.ID, *membership.RaftCluster, raft.Node, *raft.MemoryStorage, *wal.WAL) {
+func restartNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types.ID, *membership.RaftCluster, raft.Node, *raft.MemoryStorage, *wal.WAL, *wal.MemoryWAL) {
 	var walsnap walpb.Snapshot
 	if snapshot != nil {
 		walsnap.Index, walsnap.Term = snapshot.Metadata.Index, snapshot.Metadata.Term
 	}
-	w, id, cid, st, ents := readWAL(cfg.WALDir(), walsnap)
+	var w *wal.WAL
+	var id types.ID
+	var cid types.ID
+	var st raftpb.HardState
+	var ents []raftpb.Entry
+	
+	var memWAL *wal.MemoryWAL
+	if cfg.InMemoryOnly {
+		// In in-memory mode, create a new empty WAL since we can't persist
+		memWAL = wal.OpenMemoryWAL(walsnap)
+		id, cid, st, ents = readMemoryWAL(memWAL, walsnap)
+		w = nil
+	} else {
+		w, id, cid, st, ents = readWAL(cfg.WALDir(), walsnap)
+		memWAL = nil
+	}
 
 	plog.Infof("restarting member %s in cluster %s at commit index %d", id, cid, st.Commit)
 	cl := membership.NewCluster("")
@@ -463,15 +480,31 @@ func restartNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types.ID, *member
 	raftStatusMu.Lock()
 	raftStatus = n.Status
 	raftStatusMu.Unlock()
-	return id, cl, n, s, w
+	return id, cl, n, s, w, memWAL
 }
 
-func restartAsStandaloneNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types.ID, *membership.RaftCluster, raft.Node, *raft.MemoryStorage, *wal.WAL) {
+func restartAsStandaloneNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types.ID, *membership.RaftCluster, raft.Node, *raft.MemoryStorage, *wal.WAL, *wal.MemoryWAL) {
 	var walsnap walpb.Snapshot
 	if snapshot != nil {
 		walsnap.Index, walsnap.Term = snapshot.Metadata.Index, snapshot.Metadata.Term
 	}
-	w, id, cid, st, ents := readWAL(cfg.WALDir(), walsnap)
+	storageFactory := NewStorageFactory(cfg)
+	var id types.ID
+	var cid types.ID
+	var st raftpb.HardState
+	var ents []raftpb.Entry
+	
+	var w *wal.WAL
+	var memWAL *wal.MemoryWAL
+	if cfg.InMemoryOnly {
+		// In in-memory mode, create a new empty WAL since we can't persist
+		memWAL = wal.OpenMemoryWAL(walsnap)
+		id, cid, st, ents = readMemoryWAL(memWAL, walsnap)
+		w = nil
+	} else {
+		w, id, cid, st, ents = readWAL(cfg.WALDir(), walsnap)
+		memWAL = nil
+	}
 
 	// discard the previously uncommitted entries
 	for i, ent := range ents {
@@ -487,9 +520,16 @@ func restartAsStandaloneNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types
 	ents = append(ents, toAppEnts...)
 
 	// force commit newly appended entries
-	err := w.Save(raftpb.HardState{}, toAppEnts)
-	if err != nil {
-		plog.Fatalf("%v", err)
+	if cfg.InMemoryOnly {
+		err := memWAL.Save(raftpb.HardState{}, toAppEnts)
+		if err != nil {
+			plog.Fatalf("%v", err)
+		}
+	} else {
+		err := w.Save(raftpb.HardState{}, toAppEnts)
+		if err != nil {
+			plog.Fatalf("%v", err)
+		}
 	}
 	if len(ents) != 0 {
 		st.Commit = ents[len(ents)-1].Index
@@ -515,7 +555,7 @@ func restartAsStandaloneNode(cfg ServerConfig, snapshot *raftpb.Snapshot) (types
 	}
 	n := raft.RestartNode(c)
 	raftStatus = n.Status
-	return id, cl, n, s, w
+	return id, cl, n, s, w, memWAL
 }
 
 // getIDs returns an ordered set of IDs included in the given snapshot and

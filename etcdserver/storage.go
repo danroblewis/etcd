@@ -96,3 +96,21 @@ func readWAL(waldir string, snap walpb.Snapshot) (w *wal.WAL, id, cid types.ID, 
 	cid = types.ID(metadata.ClusterID)
 	return w, id, cid, st, ents
 }
+
+// readMemoryWAL reads from an in-memory WAL.
+// In in-memory mode, if the WAL is empty (newly created), it returns zero values.
+func readMemoryWAL(memWAL *wal.MemoryWAL, snap walpb.Snapshot) (id, cid types.ID, st raftpb.HardState, ents []raftpb.Entry) {
+	wmetadata, st, ents, err := memWAL.ReadAll()
+	if err != nil {
+		plog.Fatalf("read memory wal error: %v", err)
+	}
+	if len(wmetadata) == 0 {
+		// Empty WAL - return zero values (will be set by caller)
+		return types.ID(0), types.ID(0), st, ents
+	}
+	var metadata pb.Metadata
+	pbutil.MustUnmarshal(&metadata, wmetadata)
+	id = types.ID(metadata.NodeID)
+	cid = types.ID(metadata.ClusterID)
+	return id, cid, st, ents
+}

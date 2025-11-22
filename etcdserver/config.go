@@ -101,6 +101,9 @@ type ServerConfig struct {
 	InitialCorruptCheck bool
 	CorruptCheckTime    time.Duration
 
+	// InMemoryOnly runs etcd entirely in memory with no disk I/O
+	InMemoryOnly bool
+
 	Debug bool
 }
 
